@@ -790,12 +790,13 @@ class ProfileAttemptObservation(BaseModel):
     failure_kind: Literal["input_preparation", "cli_failure", "output_missing",
                           "output_validation", "timeout", "cancelled", "executor_error"] | None = None
     cli_failure_detail: str | None = Field(default=None, max_length=512)
+    report_validation_detail: str | None = Field(default=None, max_length=512)
     cli_exit_code: int | None = Field(default=None, ge=-255, le=255)
     cli_event_type: Literal["error", "turn.failed"] | None = None
     review_cycle_receipts: tuple[ReviewCycleReceipt, ...] = Field(default=(), max_length=3)
     review_cycle_stages: tuple[ReviewCycleStageObservation, ...] = Field(default=(), max_length=3)
 
-    @field_validator("cli_failure_detail")
+    @field_validator("cli_failure_detail", "report_validation_detail")
     @classmethod
     def sanitize_cli_failure_detail(cls, value: str | None) -> str | None:
         if value is None:

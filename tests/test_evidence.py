@@ -2116,6 +2116,53 @@ def test_discovery_pairs_changed_dockerfile_with_compose_runtime_config(tmp_path
     assert "related_deployment_config" in by_path["docker-compose.yaml"]["reasons"]
 
 
+def test_direct_discovery_binds_full_diff_without_keyword_only_matches(tmp_path):
+    repository = tmp_path / "repo"
+    repository.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repository), *args])
+
+    def commit(label):
+        git("add", ".")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", label)
+        return git("rev-parse", "HEAD").decode().strip()
+
+    git("init", "-q")
+    files = {
+        "type.ts": "export const type = 'address'\nexport const spare = 'other'\n",
+        "helper.ts": "import { type } from './type'\nexport function select() { return 'identity' }\n",
+        "topline.ts": "import { select } from './helper'\nselect()\n",
+        "profile.ts": "import { select } from './helper'\nselect()\n",
+        "unrelated.ts": "export const words = 'select helper address'\n",
+        "secondary.ts": "export const secondary = 1\n",
+        "other.ts": "import { spare } from './type'\nconsole.log(spare)\n",
+    }
+    for path, content in files.items():
+        (repository / path).write_text(content, encoding="utf-8")
+    base = commit("base")
+    (repository / "helper.ts").write_text(files["helper.ts"].replace("'identity'", "type"), encoding="utf-8")
+    (repository / "secondary.ts").write_text("export const secondary = 2\n", encoding="utf-8")
+    (repository / "type.ts").write_text(files["type.ts"].replace("'address'", "'proof'"), encoding="utf-8")
+    head = commit("head")
+    diff = git("diff", "--binary", "--no-ext-diff", "--no-textconv", base, head, "--")
+    context = ReviewContext(
+        repository="example/repo", base_sha=base, head_sha=head,
+        diff_sha256=hashlib.sha256(diff).hexdigest(), evidence_packet_sha256="0" * 64,
+        changed_files=("helper.ts", "secondary.ts", "type.ts"), evidence_refs=("D1",),
+    )
+    direct = discover_neighbor_evidence(context, repository, use_codegraph=False, scope="direct")
+    assert {item["path"] for item in direct["candidate_records"]} == {"topline.ts", "profile.ts"}
+    assert not direct["omissions"]
+    assert len(bind_neighbor_discovery(context, direct).diff_hunks) == 3
+    follow_up = discover_neighbor_evidence(
+        context, repository, use_codegraph=False, scope="direct", follow_up_paths=("unrelated.ts",)
+    )
+    assert "unrelated.ts" in {item["path"] for item in follow_up["candidate_records"]}
+    limited = discover_neighbor_evidence(context, repository, use_codegraph=False, scope="direct", max_candidates=1)
+    assert bind_neighbor_discovery(context, limited).neighbor_discovery_candidate_results_omitted_by_limit == 1
+
+
 def test_discovery_reports_candidates_omitted_by_result_limit(tmp_path):
     repository = tmp_path / "repo"
     repository.mkdir()

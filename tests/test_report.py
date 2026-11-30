@@ -1309,6 +1309,15 @@ def test_unresolved_description_conflict_is_rendered_and_blocks_completion(
 
     assert summary["status"] == "partial"
     assert "CONFLICT-1" in summary["status_reason"]
+    preflight = evidence_module.input_manifest_completeness(context, require_resolved_conflicts=False)
+    assert preflight["status"] == "complete"
+    assert preflight["source_conflict_status"] == "unresolved"
+    assert preflight["source_conflicts"][0]["conflict_id"] == "CONFLICT-1"
+    incomplete_manifest = manifest.model_copy(update={"source_inventory_status": "partial"})
+    incomplete_context = context.model_copy(update={"input_manifest": incomplete_manifest})
+    assert evidence_module.input_manifest_completeness(
+        incomplete_context, require_resolved_conflicts=False
+    )["status"] == "partial"
     assert "CONFLICT-1" in rendered
     assert "unresolved" in rendered
     assert any("input manifest is partial" in gap for gap in evidence_module.review_completion_gaps(context, report))

@@ -5,11 +5,27 @@ import sys
 from dataclasses import replace
 
 import pytest
+from pydantic import ValidationError
 
 from qa_orchestrator.contracts import PriorReviewDecision, ReviewAgent
 from qa_orchestrator.host import HostProfileJob
 from qa_orchestrator.orchestration import QaOrchestrator
 from qa_orchestrator.review_profiles import build_review_route
+
+
+def test_report_validation_detail_omits_private_field_names_and_values():
+    from qa_orchestrator.codex_executor import report_validation_detail
+    from qa_orchestrator.contracts import ProfileReviewReport
+
+    with pytest.raises(ValidationError) as raised:
+        ProfileReviewReport.model_validate({"profile": "private-value", "private-field": "private-input"})
+    detail = report_validation_detail(raised.value)
+    assert "profile: enum" in detail
+    assert "scope: missing" in detail
+    assert "private" not in detail
+    assert report_validation_detail(ValueError(
+        "profile report claims review of paths outside the bound change: private-path"
+    )) == "profile report claims review of paths outside the bound change"
 
 
 def test_prior_review_history_prompt_keeps_dispositions_as_context(executor_input):

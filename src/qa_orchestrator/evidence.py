@@ -924,7 +924,9 @@ def profile_input_receipt_verified(context: ReviewContext, report: ProfileReview
     return attempt.included_source_paths == expected_source_paths
 
 
-def input_manifest_completeness(context: ReviewContext | None) -> dict[str, object]:
+def input_manifest_completeness(
+    context: ReviewContext | None, *, require_resolved_conflicts: bool = True,
+) -> dict[str, object]:
     """Check host inputs against source kinds required by the changed-path scope."""
     manifest = context.input_manifest if context is not None else None
     sources = manifest.sources if manifest is not None else ()
@@ -1013,9 +1015,9 @@ def input_manifest_completeness(context: ReviewContext | None) -> dict[str, obje
     if manifest is not None and manifest.schema_version == 2:
         if source_inventory_status != "complete":
             assessment_reasons.append(f"source inventory is {source_inventory_status}")
-        if source_conflict_status == "unknown":
+        if require_resolved_conflicts and source_conflict_status == "unknown":
             assessment_reasons.append("description conflict assessment is unknown")
-        elif source_conflict_status == "unresolved":
+        elif require_resolved_conflicts and source_conflict_status == "unresolved":
             unresolved_ids = [
                 conflict["conflict_id"]
                 for conflict in source_conflicts
@@ -1053,7 +1055,8 @@ def input_manifest_completeness(context: ReviewContext | None) -> dict[str, obje
     elif assessment_reasons:
         status = (
             "partial"
-            if source_inventory_status == "partial" or source_conflict_status == "unresolved"
+            if source_inventory_status == "partial"
+            or (require_resolved_conflicts and source_conflict_status == "unresolved")
             else "unknown"
         )
         status_reason = "; ".join(assessment_reasons)
@@ -2545,12 +2548,224 @@ def _codegraph_relationship_suggestions(
     return summary
 
 
+def _changed_typescript_literal_exports(context: ReviewContext, repository: Path, path: str) -> set[str]:
+    """Restrict named-import matching only for isolated literal-constant edits."""
+    if PurePosixPath(path).suffix.lower() not in {".js", ".jsx", ".ts", ".tsx"}:
+        return set()
+    patch = _git(repository, "diff", "--no-ext-diff", "--no-textconv", "--unified=0",
+                 context.base_sha, context.head_sha, "--", f":(literal){path}")
+    changed_lines = [line[1:].strip() for line in patch.splitlines()
+                     if line.startswith((b"+", b"-")) and not line.startswith((b"+++", b"---"))]
+    literal_export = re.compile(
+        rb"""export\s+const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:'[^'\\]*'|"[^"\\]*"|\d+(?:\.\d+)?|true|false|null);?"""
+    )
+    names = set()
+    for line in changed_lines:
+        if not line or line.startswith(b"//"):
+            continue
+        match = literal_export.fullmatch(line)
+        if not match:
+            return set()
+        names.add(match[1].decode("ascii"))
+    return names
+
+
+def _discover_direct_neighbors(
+    context: ReviewContext,
+    repository: Path,
+    *,
+    max_candidates: int,
+    use_codegraph: bool,
+    follow_up_paths: Sequence[str],
+) -> dict:
+    """Bind one-hop relationship evidence plus explicitly requested source paths."""
+    diff = _diff(context, repository)
+    tracked_bytes = _git(repository, "ls-tree", "-r", "--name-only", "-z", context.head_sha)
+    if len(tracked_bytes) > _DISCOVERY_MAX_TOTAL_BYTES:
+        raise ValueError("neighbor scan exceeds the tracked-path output limit")
+    tracked = set(tracked_bytes.decode("utf-8").rstrip("\0").split("\0"))
+    if len(tracked) > _DISCOVERY_MAX_TRACKED_PATHS:
+        raise ValueError("neighbor scan exceeds the tracked-path limit")
+    changed = set(context.changed_files)
+    inventory = _diff_hunk_inventory(context, diff)
+    follow_up = set(follow_up_paths)
+    if follow_up - tracked:
+        raise ValueError("follow-up paths must name tracked files at the reviewed head")
+
+    sources = {}
+    skipped = set()
+    bytes_read = 0
+
+    def read_source(path):
+        nonlocal bytes_read
+        if path not in sources and path not in skipped:
+            obj = f"{context.head_sha}:{path}"
+            size = int(_git(repository, "cat-file", "-s", obj))
+            if size > _DISCOVERY_MAX_SOURCE_BYTES or bytes_read + size > _DISCOVERY_MAX_TOTAL_BYTES:
+                skipped.add(path)
+            else:
+                data = _git(repository, "show", obj)
+                bytes_read += len(data)
+                if _is_text_source(data):
+                    sources[path] = data
+                else:
+                    skipped.add(path)
+        return sources.get(path)
+
+    reasons: dict[str, set[str]] = {}
+
+    def add(path, reason):
+        if path in tracked and path not in changed:
+            reasons.setdefault(path, set()).add(reason)
+
+    for path in follow_up:
+        add(path, "requested_follow_up")
+    definitions = {}
+    changed_names: dict[str, set[str]] = {}
+    for path in sorted(changed & tracked):
+        if PurePosixPath(path).suffix.lower() not in _RELATIONSHIP_SOURCE_SUFFIXES:
+            continue
+        source = read_source(path)
+        if source is not None:
+            lines = source.decode("utf-8").splitlines()
+            terms = {
+                symbol
+                for hunk in inventory["hunks"]
+                if context.changed_files[hunk["changed_path_index"]] == path
+                for line in lines[max(0, hunk["new_start"] - 1) : max(0, hunk["new_start"] - 1) + hunk["new_count"]]
+                for symbol in _IDENTIFIER_TOKEN.findall(line)
+            }
+            definitions[path] = set(_defined_symbols(path, source)) & terms
+            names = _changed_typescript_literal_exports(context, repository, path)
+            if names:
+                changed_names[path] = names
+            for dependency in _referenced_module_paths(path, source, tracked):
+                add(dependency, "direct_import")
+
+    # A basename match only selects files to probe. An import must resolve to a
+    # changed path before the file can become an impact candidate.
+    module_names = sorted({
+        PurePosixPath(path).parent.name
+        if PurePosixPath(path).stem in {"index", "__init__"} else PurePosixPath(path).stem
+        for path in changed if PurePosixPath(path).suffix.lower() in _RELATIONSHIP_SOURCE_SUFFIXES
+    } - {""})
+    importer_paths = set()
+    for offset in range(0, len(module_names), _DISCOVERY_MAX_MODULE_SEARCH_TERMS):
+        names = module_names[offset : offset + _DISCOVERY_MAX_MODULE_SEARCH_TERMS]
+        args = ["git", "-C", str(repository), "grep", "-I", "-F", "-l", "-z"]
+        for name in names:
+            args.extend(("-e", name))
+        result = subprocess.run([*args, context.head_sha, "--"], capture_output=True, check=False)
+        if result.returncode not in {0, 1} or len(result.stdout) > _DISCOVERY_MAX_TOTAL_BYTES:
+            raise ValueError("pinned Git direct-import search failed or exceeded its output limit")
+        importer_paths.update(
+            part.decode("utf-8").split(":", 1)[-1] for part in result.stdout.split(b"\0") if part
+        )
+    import_targets = tracked | changed
+    for path in sorted((importer_paths & tracked) - changed):
+        if PurePosixPath(path).suffix.lower() not in _RELATIONSHIP_SOURCE_SUFFIXES:
+            continue
+        source = read_source(path)
+        if source is None:
+            continue
+        targets = _referenced_module_paths(path, source, import_targets) & changed
+        if targets and targets <= changed_names.keys():
+            text = source.decode("utf-8")
+            for match in _TS_MODULE_REFERENCE.finditer(text):
+                imported = _tracked_typescript_module_paths(path, match.group("module"), import_targets)
+                bindings = match.group("bindings")
+                if any("*" in bindings or changed_names[target] & set(_IDENTIFIER_TOKEN.findall(bindings))
+                       for target in imported & targets):
+                    break
+            else:
+                if not any(
+                    _tracked_typescript_module_paths(path, match.group("module"), import_targets) & targets
+                    for match in _TS_DYNAMIC_MODULE_REFERENCE.finditer(text)
+                ):
+                    continue
+        if targets:
+            add(path, "direct_importer")
+    graph = _codegraph_relationship_suggestions(
+        repository, context, definitions, tracked, enabled=use_codegraph, max_candidates=max_candidates,
+    )
+    for relation in ("caller", "callee"):
+        for edge in graph[relation + "_candidates"]:
+            add(edge["path"], f"codegraph_{relation}")
+
+    omissions = []
+    def omit(kind, paths, count, limit=None):
+        if count:
+            details = {"kind": kind, "count": count, "examples": sorted(paths)[:_DISCOVERY_MAX_OMISSION_EXAMPLES]}
+            if limit is not None:
+                details["limit"] = limit
+            omissions.append(details)
+
+    candidates = [
+        (path, source) for path in sorted(reasons, key=lambda path: (path not in follow_up, path))
+        if (source := read_source(path)) is not None
+    ]
+    omitted = max(0, len(candidates) - max_candidates)
+    omit("candidate_source_size_limit", skipped, len(skipped))
+    omit("candidate_result_limit", [path for path, _ in candidates[max_candidates:]], omitted, max_candidates)
+    if graph["truncated"]:
+        omit("codegraph_symbol_query_limit", (), max(1, graph["symbols_omitted_by_limit"]))
+    records = []
+    used_refs = set(context.evidence_refs)
+    next_id = 1
+    for path, source in candidates[:max_candidates]:
+        while f"N{next_id:04d}" in used_refs:
+            next_id += 1
+        record = EvidenceRecord(
+            evidence_ref=f"N{next_id:04d}", kind="source", revision=context.head_sha,
+            path=path, sha256=hashlib.sha256(source).hexdigest(), source_text_available=True,
+        )
+        next_id += 1
+        records.append({
+            "path": path, "reasons": sorted(reasons[path]), "categories": list(_neighbor_categories(path)),
+            "size_bytes": len(source), "record": record.model_dump(mode="json"),
+        })
+    manifest = [
+        {"candidate_id": item["record"]["evidence_ref"], "relation": "discovery_candidate", "locator": item["path"]}
+        for item in records
+    ]
+    payload = {
+        "schema_version": 2,
+        "method": "pinned_direct_relationships",
+        "base_sha": context.base_sha,
+        "head_sha": context.head_sha,
+        "diff_sha256": context.diff_sha256,
+        "changed_files": list(context.changed_files),
+        "diff_hunk_inventory": inventory,
+        "candidate_records": records,
+        "candidate_manifest": manifest,
+        "candidate_count": len(manifest),
+        "candidate_set_sha256": impact_candidate_set_sha256(tuple(
+            (item["candidate_id"], item["relation"], item["locator"]) for item in manifest
+        )),
+        "candidate_limit": max_candidates,
+        "candidate_results_considered": len(candidates),
+        "candidate_results_omitted_by_limit": omitted,
+        "omissions": omissions,
+        "codegraph": graph,
+        "follow_up_paths": sorted(follow_up),
+        "exhaustive": False,
+        "notes": [
+            "Covers direct resolved imports and available revision-matched CodeGraph edges.",
+            "Keyword hits alone do not qualify. Check CodeGraph diagnostics and follow up on material dynamic, missing, or external links.",
+        ],
+    }
+    payload["discovery_sha256"] = neighbor_discovery_sha256(payload)
+    return payload
+
+
 def discover_neighbor_evidence(
     context: ReviewContext,
     repository: Path,
     *,
     max_candidates: int = 50,
     use_codegraph: bool = True,
+    scope: str = "broad",
+    follow_up_paths: Sequence[str] = (),
 ) -> dict:
     """Suggest pinned declarations, callers, contracts, tests and test manifests.
 
@@ -2559,6 +2774,13 @@ def discover_neighbor_evidence(
     """
     if not 1 <= max_candidates <= _DISCOVERY_MAX_CANDIDATES:
         raise ValueError("neighbor candidate limit must be between 1 and 200")
+    if scope == "direct":
+        return _discover_direct_neighbors(
+            context, repository, max_candidates=max_candidates, use_codegraph=use_codegraph,
+            follow_up_paths=follow_up_paths,
+        )
+    if scope != "broad" or follow_up_paths:
+        raise ValueError("follow-up paths require direct neighbor discovery")
     pinned_diff = _diff(context, repository)
     diff_hunk_inventory = _diff_hunk_inventory(context, pinned_diff)
     if _git(repository, "cat-file", "-t", context.head_sha).strip() != b"commit":
@@ -4217,6 +4439,8 @@ def evidence_main(argv: list[str]) -> int:
         help="Suggest pinned relations, contracts, tests and test dependency manifests",
     )
     discover.add_argument("--max-candidates", default=50, type=int)
+    discover.add_argument("--scope", choices=("broad", "direct"), default="broad")
+    discover.add_argument("--follow-up-path", action="append", default=[])
     discover.add_argument(
         "--codegraph",
         action=argparse.BooleanOptionalAction,
@@ -4387,6 +4611,8 @@ def evidence_main(argv: list[str]) -> int:
             args.repository,
             max_candidates=args.max_candidates,
             use_codegraph=args.codegraph,
+            scope=args.scope,
+            follow_up_paths=args.follow_up_path,
         )
         if args.bound_context:
             output_paths = {args.context.resolve()}

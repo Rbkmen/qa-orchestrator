@@ -1565,7 +1565,8 @@ async def test_invalid_output_is_retained_privately_across_a_retry(host_session)
     secret = b"private diagnostic output"
     async def execute(job):
         if job.attempt == 1:
-            raise InvalidOutput("invalid", retained_output=secret)
+            raise InvalidOutput("invalid", retained_output=secret, validation_detail="evidence_ref: pattern")
+        assert job.retry_validation_detail == "evidence_ref: pattern"
         return report(job.profile, job.session.review_context)
 
     result = await HostReviewAdapter(
@@ -1575,8 +1576,34 @@ async def test_invalid_output_is_retained_privately_across_a_retry(host_session)
     assert len(result.retained_outputs) == 1
     assert result.retained_outputs[0].attempt == 1
     assert result.retained_outputs[0].raw_output == secret
+    assert result.execution_attempts[0].report_validation_detail == "evidence_ref: pattern"
     assert secret.decode() not in repr(result)
     assert secret.decode() not in result.session.model_dump_json()
+
+
+async def test_strict_profile_failure_saves_partial_with_execution_blocker(tmp_path, bound_review_context):
+    from qa_orchestrator.contracts import ReviewInputManifest
+
+    manifest = ReviewInputManifest(
+        schema_version=2, source_inventory_status="complete", source_conflict_status="clear", sources=(),
+    )
+    context = bound_review_context.model_copy(update={"input_manifest": manifest})
+    service = OrchestratorService.from_settings(data_dir=tmp_path)
+    session = service.start_qa_orchestration("ordinary_review", context)
+    service.advance_qa_orchestration(AdvanceQaOrchestrationRequest(
+        run_id=session.run_id, completed_step="triage", status="completed",
+        selected_profile=ReviewAgent.PYTHON_REVIEWER,
+    ))
+
+    async def execute(job):
+        raise RetryableProfileError("temporary")
+
+    result = await HostReviewAdapter(
+        service, HostExecutionPolicy(max_retries=0),
+    ).run_primary_review(session.run_id, execute, lambda _: DeepReviewSignals())
+    assert [failure.reason for failure in result.failures] == ["retry_exhausted"]
+    assert result.session.status == "partial"
+    assert result.session.review_execution_blocker == "python_reviewer: retry_exhausted"
 
 
 async def test_stop_failure_returns_unsaved_reports_and_marks_snapshot_unavailable(host_session, monkeypatch):

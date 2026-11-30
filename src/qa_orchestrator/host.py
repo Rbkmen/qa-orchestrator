@@ -36,6 +36,7 @@ from qa_orchestrator.evidence import (
     validate_context_selection,
     validate_registered_locations,
 )
+from qa_orchestrator.failure_diagnostics import sanitize_failure_detail
 from qa_orchestrator.orchestration import (
     AdvanceQaOrchestrationRequest,
     DeepReviewAssessment,
@@ -80,6 +81,7 @@ class ProfileOutputError(ValueError):
         review_head_sha: str | None = None,
         review_diff_sha256: str | None = None,
         source_packet_sha256: str | None = None,
+        validation_detail: str | None = None,
     ):
         if retained_output is not None and len(retained_output) > _MAX_PROFILE_REVIEW_REPORT_BYTES:
             raise ValueError("retained output exceeds the profile report limit")
@@ -90,6 +92,7 @@ class ProfileOutputError(ValueError):
         self.review_head_sha = review_head_sha
         self.review_diff_sha256 = review_diff_sha256
         self.source_packet_sha256 = source_packet_sha256
+        self.validation_detail = sanitize_failure_detail(validation_detail) if validation_detail else None
 
 
 @dataclass(frozen=True)
@@ -124,6 +127,7 @@ class HostProfileJob:
     attempt: int
     review_rules: ReviewRuleset | None = None
     observation: ProfileAttemptObservation | None = None
+    retry_validation_detail: str | None = None
 
 
 @dataclass(frozen=True)
@@ -359,6 +363,7 @@ class HostReviewAdapter:
                         session.review_context.changed_files
                     ) if session.review_context.review_rules else None,
                     observation,
+                    attempts[-1].report_validation_detail if attempts else None,
                 )
                 attempt_started = datetime.now(UTC)
                 clock = perf_counter()
@@ -429,6 +434,10 @@ class HostReviewAdapter:
                             exc.missing_source_paths, exc.review_head_sha,
                             exc.review_diff_sha256, exc.source_packet_sha256,
                         ))
+                    if isinstance(exc, ProfileOutputError):
+                        observation.report_validation_detail = exc.validation_detail
+                        if exc.validation_detail:
+                            observation.failure_kind = "output_validation"
                     outcome = "timeout" if isinstance(exc, TimeoutError) else "retryable_error"
                     if isinstance(exc, TimeoutError):
                         observation.failure_kind = "timeout"
@@ -932,6 +941,7 @@ class HostReviewAdapter:
                     completed_step=current.current_step,
                     status="partial",
                     stop_reason=reason,
+                    review_execution_blocker=reason[:2000] if current.current_step is OrchestrationStep.PRIMARY_REVIEW else None,
                     request_id=f"host-stop-{uuid4().hex}",
                     expected_revision=expected_revision,
                 )
